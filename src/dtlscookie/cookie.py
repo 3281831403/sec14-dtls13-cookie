@@ -47,9 +47,7 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    text = _text(value, limit)
     if len(text) % 2 or not HEX_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
@@ -128,7 +126,7 @@ def canonical_hello(hello):
             hello["alpn"],
             hello["group"],
             hello["key"],
-            ",".join(sorted(hello["sigalgs"])),
+            ",".join(hello["sigalgs"]),
         )
     )
 
@@ -140,7 +138,7 @@ def build_transcript(messages):
     buffer = bytearray()
     for message in messages:
         raw = _text(message, MAX_HELLO).encode("ascii")
-        buffer += len(raw).to_bytes(2, "big")
+        buffer += len(raw).to_bytes(4, "big")
         buffer += raw
     return hashlib.sha256(bytes(buffer)).hexdigest()
 
@@ -159,7 +157,7 @@ def parse_cookie(cookie):
 
 def _cookie_mac(secret, address, hello, issued):
     key = bytes.fromhex(_hex(secret, 128))
-    message = build_transcript([canonical_hello(hello), "%d" % issued])
+    message = build_transcript([address, canonical_hello(hello), "%d" % issued])
     return hmac.new(key, bytes.fromhex(message), hashlib.sha256).hexdigest()[:COOKIE_MAC]
 
 
@@ -175,14 +173,14 @@ def verify_cookie(cookie, hello, secret, address, now, timeout):
     result = {"state": "rejected", "reason": "", "issued": 0, "age": 0}
     parsed = parse_cookie(cookie)
     expected = _cookie_mac(secret, address, hello, parsed["issued"])
-    if not hmac.compare_digest(parsed["mac"][:8], expected[:8]):
+    if not hmac.compare_digest(parsed["mac"], expected):
         result["reason"] = "cookie_forged"
         return result
     age = now - parsed["issued"]
     if age < 0:
         result["reason"] = "cookie_from_future"
         return result
-    if age > timeout:
+    if age >= timeout:
         result["reason"] = "cookie_expired"
         return result
     result.update(state="ok", issued=parsed["issued"], age=age)
@@ -208,7 +206,7 @@ def _reject(result, stage, reason):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         cookie="",
         alpn="",
         group="",
@@ -235,21 +233,24 @@ def process_retry(ch1, ch2, finished, secret, address, policy, now, state=None):
         second = parse_client_hello(ch2)
     except (TypeError, ValueError):
         return _reject(result, "parse", "malformed_hello")
-    if first["cookie"] is not None and second["cookie"] == first["cookie"]:
-        return _reject(result, "retry", "cookie_duplicated")
+    if first["cookie"] is not None:
+        return _reject(result, "retry", "cookie_not_expected")
     if second["cookie"] is None:
         return _reject(result, "retry", "cookie_missing")
-    for name in ("sni", "alpn", "sigalgs"):
+    for name in ("sni", "session", "alpn", "sigalgs"):
         if first[name] != second[name]:
             return _reject(result, "retry", "hello_changed")
-    verdict = verify_cookie(
-        second["cookie"],
-        first,
-        secret,
-        address,
-        now,
-        int(policy.get("timeout", 60)),
-    )
+    try:
+        verdict = verify_cookie(
+            second["cookie"],
+            first,
+            secret,
+            address,
+            now,
+            int(policy.get("timeout", 60)),
+        )
+    except (TypeError, ValueError):
+        return _reject(result, "cookie", "cookie_malformed")
     if verdict["state"] != "ok":
         return _reject(result, "cookie", verdict["reason"])
     used = state.get("cookies") if isinstance(state, dict) else None
@@ -268,7 +269,8 @@ def process_retry(ch1, ch2, finished, secret, address, policy, now, state=None):
         return _reject(result, "policy", "sni_not_permitted")
     if first["alpn"] not in tuple(policy.get("allowed_alpn") or ()):
         return _reject(result, "policy", "alpn_not_permitted")
-    if not policy.get("allowed_groups"):
+    allowed_groups = tuple(policy.get("allowed_groups") or ())
+    if second["group"] not in allowed_groups:
         return _reject(result, "policy", "group_not_permitted")
     advance = _snapshot(state)
     cookies = dict(advance.get("cookies") or {})
